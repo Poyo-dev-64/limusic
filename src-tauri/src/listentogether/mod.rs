@@ -14,7 +14,8 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use listen_protocol::{
-    ClientMessage, Playback, PlaybackKind, RoomState, ServerMessage, Suggestion, Track, User,
+    ClientMessage, GuestAction, ParticipantPermission, Playback, PlaybackKind, RoomState,
+    ServerMessage, Suggestion, Track, User,
 };
 use tauri::{AppHandle, Emitter};
 use tokio::net::TcpStream;
@@ -49,10 +50,15 @@ pub enum SyncCommand {
     SyncQueue {
         queue: Vec<Track>,
     },
-    /// Host: a guest's track to insert at the guest boundary (auto-approved suggestion,
-    /// `queued_by` already stamped with the guest's name).
-    GuestAdd {
-        track: Track,
+    /// Guest: mirror the host's queue repeat mode (`"off" | "all" | "one"`).
+    SetRepeat {
+        mode: String,
+    },
+    /// Host: apply a playback or queue control sent by a `Control` participant.
+    GuestAction {
+        gen: u64,
+        from_username: String,
+        action: GuestAction,
     },
     /// We just became host of a freshly-created room — seed the room with our current now-playing.
     HostSeed,
@@ -200,6 +206,18 @@ impl Inner {
         self.users = state.users.clone();
         self.current_track = state.current_track.clone();
         self.queue = state.queue.clone();
+        self.suggestions = state.suggestions.clone();
+    }
+
+    fn my_permission(&self) -> ParticipantPermission {
+        if self.role != Role::Guest {
+            return ParticipantPermission::Control;
+        }
+        self.my_id
+            .as_deref()
+            .and_then(|me| self.users.iter().find(|u| u.user_id == me))
+            .map(|u| u.permission)
+            .unwrap_or(ParticipantPermission::RequestSongs)
     }
 }
 
@@ -261,6 +279,14 @@ impl LtSession {
         self.inner.lock().await.role == Role::Host
     }
 
+    pub async fn is_host_gen(&self, gen: u64) -> bool {
+        self.gen.load(Ordering::SeqCst) == gen && self.inner.lock().await.role == Role::Host
+    }
+
+    pub async fn my_permission(&self) -> ParticipantPermission {
+        self.inner.lock().await.my_permission()
+    }
+
     /// Our own display name in the room (None outside one) — stamps the host's queue adds.
     pub async fn my_username(&self) -> Option<String> {
         let inner = self.inner.lock().await;
@@ -313,19 +339,51 @@ impl LtSession {
     pub async fn transfer_host(&self, user_id: String) {
         self.send(ClientMessage::TransferHost { user_id }).await;
     }
-    pub async fn suggest(&self, track: Track) {
+    pub async fn set_permission(&self, user_id: String, permission: ParticipantPermission) {
+        self.send(ClientMessage::SetPermission { user_id, permission }).await;
+    }
+    pub async fn send_guest_action(&self, mut action: GuestAction) {
+        match &mut action {
+            GuestAction::PlayTrack { track } => {
+                if !shareable(track) {
+                    return;
+                }
+            }
+            GuestAction::PlayTracks { tracks, start, .. } => {
+                retain_shareable_tracks(tracks, Some(start));
+                if tracks.is_empty() {
+                    return;
+                }
+            }
+            GuestAction::Enqueue { tracks, .. } => {
+                retain_shareable_tracks(tracks, None);
+                if tracks.is_empty() {
+                    return;
+                }
+            }
+            _ => {}
+        }
+        self.send(ClientMessage::GuestAction { action }).await;
+    }
+    pub async fn suggest(&self, track: Track) -> bool {
         if !shareable(&track) {
-            return;
+            return false;
         }
         self.send(ClientMessage::Suggest { track }).await;
+        true
     }
-    /// Host: approve a suggestion. Returns its track so the caller can add it to the real playback
-    /// queue (the host owns the queue; the server just notifies the suggester).
+    /// Host: approve a suggestion. Returns its track (stamped with `queued_by`) so the caller
+    /// can add it to the real playback queue.
     pub async fn approve_suggestion(&self, id: String) -> Option<Track> {
         let track = {
             let mut inner = self.inner.lock().await;
             let idx = inner.suggestions.iter().position(|s| s.id == id);
-            idx.map(|i| inner.suggestions.remove(i).track)
+            idx.map(|i| {
+                let s = inner.suggestions.remove(i);
+                let mut t = s.track;
+                t.queued_by = Some(s.from_username);
+                t
+            })
         };
         self.send(ClientMessage::ApproveSuggestion { id }).await;
         self.emit_state().await;
@@ -638,9 +696,8 @@ impl LtSession {
                     let became = me.as_deref() == Some(host_id.as_str());
                     inner.role = if became { Role::Host } else { Role::Guest };
                     if !became {
-                        // The server re-sends these to the new host; ours can't be acted on now.
+                        // The server re-sends pending joins to the new host; ours can't be acted on now.
                         inner.pending_joins.clear();
-                        inner.suggestions.clear();
                     }
                     became
                 };
@@ -669,25 +726,81 @@ impl LtSession {
             }
 
             ServerMessage::SuggestionReceived { suggestion } => {
-                // Spotify-Jam-style: guest adds go straight into the queue — no host approval
-                // step. Stamp who added it, tell the server it's handled (notifies the guest),
-                // and hand the track to the bridge to insert at the guest boundary.
-                let mut track = suggestion.track;
-                if !shareable(&track) {
-                    self.send(ClientMessage::RejectSuggestion { id: suggestion.id }).await;
+                if !shareable(&suggestion.track) {
+                    if self.inner.lock().await.role == Role::Host {
+                        self.send(ClientMessage::RejectSuggestion { id: suggestion.id }).await;
+                    }
                     return false;
                 }
-                track.queued_by = Some(suggestion.from_username.clone());
-                let title = track.title.clone();
-                self.send(ClientMessage::ApproveSuggestion { id: suggestion.id }).await;
-                let _ = self.sync_tx.send(SyncCommand::GuestAdd { track });
-                self.emit_notice(&format!("{} added {title}", suggestion.from_username)).await;
+                let notify = {
+                    let mut inner = self.inner.lock().await;
+                    if !inner.suggestions.iter().any(|s| s.id == suggestion.id) {
+                        inner.suggestions.push(suggestion.clone());
+                    }
+                    (inner.role == Role::Host).then(|| {
+                        format!("{} requested {}", suggestion.from_username, suggestion.track.title)
+                    })
+                };
+                if let Some(msg) = notify {
+                    self.emit_notice(&msg).await;
+                }
             }
-            ServerMessage::SuggestionApproved { .. } => {
-                self.emit_notice("Added to the session queue.").await;
+            ServerMessage::SuggestionApproved { id } => {
+                let mine = {
+                    let mut inner = self.inner.lock().await;
+                    let idx = inner.suggestions.iter().position(|s| s.id == id);
+                    idx.map(|i| inner.suggestions.remove(i))
+                        .is_some_and(|s| inner.my_id.as_deref() == Some(s.from_user_id.as_str()))
+                };
+                if mine {
+                    self.emit_notice("Your request was added to the queue.").await;
+                }
             }
-            ServerMessage::SuggestionRejected { reason, .. } => {
-                self.emit_notice(&reason).await;
+            ServerMessage::SuggestionRejected { id, reason } => {
+                let mine = {
+                    let mut inner = self.inner.lock().await;
+                    let idx = inner.suggestions.iter().position(|s| s.id == id);
+                    idx.map(|i| inner.suggestions.remove(i))
+                        .is_some_and(|s| inner.my_id.as_deref() == Some(s.from_user_id.as_str()))
+                };
+                if mine {
+                    self.emit_notice(&reason).await;
+                }
+            }
+            ServerMessage::PermissionChanged { user_id, permission } => {
+                let is_me = {
+                    let mut inner = self.inner.lock().await;
+                    if let Some(u) = inner.users.iter_mut().find(|u| u.user_id == user_id) {
+                        u.permission = permission;
+                    }
+                    inner.my_id.as_deref() == Some(user_id.as_str())
+                };
+                if is_me {
+                    let msg = match permission {
+                        ParticipantPermission::ListenOnly => "You are now in listen-only mode.",
+                        ParticipantPermission::RequestSongs => "You can now request songs.",
+                        ParticipantPermission::Control => {
+                            "You can now control playback and play songs."
+                        }
+                    };
+                    self.emit_notice(msg).await;
+                }
+            }
+            ServerMessage::GuestAction { from_username, action, .. } => {
+                if self.inner.lock().await.role != Role::Host {
+                    return false;
+                }
+                let ok = match &action {
+                    GuestAction::PlayTrack { track } => shareable(track),
+                    GuestAction::PlayTracks { tracks, .. }
+                    | GuestAction::Enqueue { tracks, .. } => !tracks.is_empty(),
+                    _ => true,
+                };
+                if ok {
+                    let gen = self.gen.load(Ordering::SeqCst);
+                    let _ =
+                        self.sync_tx.send(SyncCommand::GuestAction { gen, from_username, action });
+                }
             }
 
             ServerMessage::Kicked { reason } => {
@@ -742,6 +855,7 @@ impl LtSession {
                 queue: p.queue.unwrap_or_default(),
             }),
             PlaybackKind::SyncQueue => p.queue.map(|queue| SyncCommand::SyncQueue { queue }),
+            PlaybackKind::SetRepeat => p.repeat.map(|mode| SyncCommand::SetRepeat { mode }),
             PlaybackKind::SetVolume => None,
         };
         if let Some(cmd) = cmd {
@@ -780,6 +894,7 @@ impl LtSession {
             // opens it. `serverUrl` stays empty until they pick their own, which is what keeps the
             // address off every other screen.
             "defaultServerUrl": DEFAULT_SERVER,
+            "myPermission": inner.my_permission(),
             "users": inner.users,
             "currentTrack": inner.current_track,
             "queue": inner.queue,
@@ -809,6 +924,26 @@ pub(crate) fn shareable(t: &Track) -> bool {
     t.id.len() == 11 && t.id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+fn retain_shareable_tracks(tracks: &mut Vec<Track>, start: Option<&mut Option<usize>>) {
+    let Some(start_slot) = start else {
+        tracks.retain(shareable);
+        return;
+    };
+    let orig_start = *start_slot;
+    let mut new_start = None;
+    let mut kept = Vec::with_capacity(tracks.len());
+    for (i, t) in tracks.drain(..).enumerate() {
+        if shareable(&t) {
+            if orig_start == Some(i) {
+                new_start = Some(kept.len());
+            }
+            kept.push(t);
+        }
+    }
+    *tracks = kept;
+    *start_slot = new_start;
+}
+
 fn keep_shareable(p: &mut Playback) {
     p.track = p.track.take().filter(shareable);
     if let Some(q) = &mut p.queue {
@@ -828,8 +963,18 @@ fn sanitize(sm: &mut ServerMessage) {
         | ServerMessage::LinkJoined { state, .. } => {
             state.current_track = state.current_track.take().filter(shareable);
             state.queue.retain(shareable);
+            state.suggestions.retain(|s| shareable(&s.track));
         }
         ServerMessage::SyncPlayback(p) => keep_shareable(p),
+        ServerMessage::GuestAction { action, .. } => match action {
+            GuestAction::PlayTracks { tracks, start, .. } => {
+                retain_shareable_tracks(tracks, Some(start));
+            }
+            GuestAction::Enqueue { tracks, .. } => {
+                retain_shareable_tracks(tracks, None);
+            }
+            _ => {}
+        },
         ServerMessage::SuggestionReceived { .. }
         | ServerMessage::Pong
         | ServerMessage::JoinRequest { .. }
@@ -839,6 +984,7 @@ fn sanitize(sm: &mut ServerMessage) {
         | ServerMessage::UserDisconnected { .. }
         | ServerMessage::UserReconnected { .. }
         | ServerMessage::HostChanged { .. }
+        | ServerMessage::PermissionChanged { .. }
         | ServerMessage::SuggestionApproved { .. }
         | ServerMessage::SuggestionRejected { .. }
         | ServerMessage::Kicked { .. }
@@ -1034,6 +1180,100 @@ mod tests {
     #[tokio::test]
     async fn no_addresses_is_an_error_not_a_hang() {
         assert!(connect_first(&[]).await.is_err());
+    }
+
+    #[test]
+    fn guest_permissions_and_sanitize() {
+        let mut inner = Inner { role: Role::Guest, my_id: Some("u1".into()), ..Inner::default() };
+        assert_eq!(inner.my_permission(), ParticipantPermission::RequestSongs);
+        inner.users.push(User {
+            user_id: "u1".into(),
+            username: "Ann".into(),
+            is_host: false,
+            is_connected: true,
+            permission: ParticipantPermission::ListenOnly,
+        });
+        assert_eq!(inner.my_permission(), ParticipantPermission::ListenOnly);
+        inner.users[0].permission = ParticipantPermission::Control;
+        assert_eq!(inner.my_permission(), ParticipantPermission::Control);
+        inner.role = Role::Host;
+        assert_eq!(inner.my_permission(), ParticipantPermission::Control);
+
+        // Sanitize strips unshareable tracks from suggestions and GuestAction::PlayTracks while preserving start.
+        let mut sm = ServerMessage::GuestAction {
+            from_user_id: "u1".into(),
+            from_username: "Ann".into(),
+            action: GuestAction::PlayTracks {
+                tracks: vec![
+                    track("LOCAL:/etc/passwd"),
+                    track("dQw4w9WgXcQ"),
+                    track("a-B_c123456"),
+                ],
+                start: Some(2),
+                source_id: None,
+                source_name: None,
+                shuffle: false,
+            },
+        };
+        sanitize(&mut sm);
+        let ServerMessage::GuestAction {
+            action: GuestAction::PlayTracks { tracks, start, .. },
+            ..
+        } = sm
+        else {
+            unreachable!()
+        };
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(start, Some(1));
+
+        // Multiple unshareable rows ahead of the selection must adjust against the original index.
+        let mut tracks = vec![
+            track("LOCAL:/a.mp3"),
+            track("dQw4w9WgXcQ"),
+            track("LOCAL:/b.mp3"),
+            track("a-B_c123456"),
+            track("b-C_d123456"),
+        ];
+        let mut sel = Some(3);
+        retain_shareable_tracks(&mut tracks, Some(&mut sel));
+        assert_eq!(
+            tracks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            ["dQw4w9WgXcQ", "a-B_c123456", "b-C_d123456"]
+        );
+        assert_eq!(sel, Some(1));
+
+        let mut tracks = vec![track("LOCAL:/a.mp3"), track("dQw4w9WgXcQ")];
+        let mut sel = Some(0);
+        retain_shareable_tracks(&mut tracks, Some(&mut sel));
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(sel, None);
+
+        let mut rs = RoomState {
+            suggestions: vec![
+                Suggestion {
+                    id: "bad".into(),
+                    from_user_id: "u1".into(),
+                    from_username: "Ann".into(),
+                    track: track("LOCAL:/secret.mp3"),
+                },
+                Suggestion {
+                    id: "ok".into(),
+                    from_user_id: "u1".into(),
+                    from_username: "Ann".into(),
+                    track: track("dQw4w9WgXcQ"),
+                },
+            ],
+            ..Default::default()
+        };
+        let mut joined = ServerMessage::JoinApproved {
+            user_id: "u2".into(),
+            session_token: "tok".into(),
+            state: std::mem::take(&mut rs),
+        };
+        sanitize(&mut joined);
+        let ServerMessage::JoinApproved { state, .. } = joined else { unreachable!() };
+        assert_eq!(state.suggestions.len(), 1);
+        assert_eq!(state.suggestions[0].id, "ok");
     }
 }
 

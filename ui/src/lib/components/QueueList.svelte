@@ -5,7 +5,13 @@
 	import { fade, fly } from 'svelte/transition';
 	import { MediaQuery } from 'svelte/reactivity';
 	import { HugeiconsIcon } from '@hugeicons/svelte';
-	import { ArrowTurnBackwardIcon, InfinityIcon } from '@hugeicons/core-free-icons';
+	import {
+		ArrowTurnBackwardIcon,
+		Cancel01Icon,
+		InfinityIcon,
+		MusicNote01Icon,
+		Tick02Icon
+	} from '@hugeicons/core-free-icons';
 	import TrackRow from '$lib/components/TrackRow.svelte';
 	import NowPlayingPill from '$lib/components/NowPlayingPill.svelte';
 	import { Button } from '$lib/components/ui/button';
@@ -23,15 +29,18 @@
 	import { rowScroller } from '$lib/rows.svelte';
 	import { dragScroll, QUEUE_ROW_MIME } from '$lib/dnd';
 	import { playback, prefs, setAutoplay, openAddToPlaylist } from '$lib/player.svelte';
-	import { lt } from '$lib/lt.svelte';
+	import { lt, myPermission } from '$lib/lt.svelte';
 	import { appearance } from '$lib/theme.svelte';
 	import { currentLocale, t } from '$lib/i18n.svelte';
 
 	const reducedMotion = new MediaQuery('(prefers-reduced-motion: reduce)');
 
-	// Guests are add-only in a session: no removing, reordering, clearing or autoplay of their own.
+	// Host and Control participants can edit/reorder the queue; Autoplay remains host-only.
 	// The playing row can't be removed either (backend guards it too).
-	const canEdit = $derived(lt.role !== 'guest');
+	const isHost = $derived(lt.role === 'host');
+	const canEdit = $derived(lt.role !== 'guest' || myPermission() === 'control');
+	const canAutoplay = $derived(lt.role !== 'guest');
+	const pendingRequests = $derived(lt.role !== 'none' ? lt.suggestions : []);
 
 	// --- drag to reorder ---------------------------------------------------------------------
 	// Upcoming rows only: the playing track and what came before it stay put (the backend clamps to
@@ -244,6 +253,78 @@
 	}
 </script>
 
+{#snippet requestRows()}
+	<div role="list" class="my-1 flex flex-col gap-0.5 rounded-lg bg-muted/20 py-1">
+		{#each pendingRequests as req (req.id)}
+			<div
+				role="listitem"
+				class="flex min-w-0 items-center gap-2.5 rounded-lg px-2 py-1.5 opacity-60 transition-opacity hover:bg-muted/40 hover:opacity-80"
+				in:arrive={motion.rows}
+				out:leave={motion.rows}
+			>
+				{#if req.track.thumbnail}
+					<img
+						src={req.track.thumbnail}
+						alt=""
+						class="h-10 w-10 shrink-0 rounded-md object-cover grayscale"
+					/>
+				{:else}
+					<div
+						class="flex h-10 w-10 shrink-0 items-center justify-center rounded-md bg-muted text-muted-foreground"
+					>
+						<HugeiconsIcon icon={MusicNote01Icon} class="h-4 w-4" />
+					</div>
+				{/if}
+				<div class="min-w-0 flex-1">
+					<div class="flex min-w-0 items-center gap-1.5">
+						<span class="truncate text-sm font-medium text-muted-foreground">
+							{req.track.title}
+						</span>
+						<span
+							class="shrink-0 rounded-full border border-muted-foreground/30 bg-muted px-1.5 py-0.5 text-[10px] font-medium leading-none text-muted-foreground"
+						>
+							{t('player.request_badge')}
+						</span>
+					</div>
+					<div class="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground/80">
+						{#if req.track.artist}
+							<span class="truncate">{req.track.artist}</span>
+							<span aria-hidden="true">·</span>
+						{/if}
+						<span class="shrink-0 truncate font-medium">
+							{t('player.requested_by', { user: req.from_username })}
+						</span>
+					</div>
+				</div>
+				{#if isHost}
+					<div class="flex shrink-0 items-center gap-1">
+						<Button
+							variant="ghost"
+							size="icon"
+							class="h-7 w-7 cursor-pointer text-muted-foreground hover:bg-green-500/15 hover:text-green-600 dark:hover:text-green-400"
+							title={t('player.approve_request')}
+							aria-label={t('player.approve_request')}
+							onclick={() => api.ltApproveSuggestion(req.id)}
+						>
+							<HugeiconsIcon icon={Tick02Icon} class="h-4 w-4" />
+						</Button>
+						<Button
+							variant="ghost"
+							size="icon"
+							class="h-7 w-7 cursor-pointer text-muted-foreground hover:bg-destructive/15 hover:text-destructive"
+							title={t('player.reject_request')}
+							aria-label={t('player.reject_request')}
+							onclick={() => api.ltRejectSuggestion(req.id)}
+						>
+							<HugeiconsIcon icon={Cancel01Icon} class="h-4 w-4" />
+						</Button>
+					</div>
+				{/if}
+			</div>
+		{/each}
+	</div>
+{/snippet}
+
 {#snippet rows(list: QueueRow[], w: RowWindow)}
 	<!-- The padding stands in for the rows outside the window, so this block is exactly as tall as
 	     all of its rows. -->
@@ -324,7 +405,7 @@
 				<p class="truncate text-xs text-muted-foreground tabular-nums">{leftLabel}</p>
 			{/if}
 		</div>
-		{#if canEdit}
+		{#if canAutoplay}
 			<!-- Right where its tracks are drawn, rather than three levels into Settings. -->
 			<label
 				class="flex shrink-0 cursor-pointer items-center gap-2 text-xs font-medium text-muted-foreground"
@@ -371,6 +452,20 @@
 		</div>
 	{/if}
 {/if}
+<!-- Pending Listen Together requests stay pinned above the virtualized track scroller so
+     they never shift `blockWindows` / `playingY`, and ignored requests remain visible without
+     ever entering the playable queue. -->
+{#if pendingRequests.length}
+	<div class="shrink-0 border-b px-2 pt-2 pb-1.5">
+		<div class="flex items-center gap-1.5 px-2 pb-1 text-xs font-medium text-muted-foreground">
+			<HugeiconsIcon icon={MusicNote01Icon} class="h-3.5 w-3.5" />
+			<span>{t('player.requested_songs', { count: pendingRequests.length })}</span>
+		</div>
+		<div class="max-h-52 overflow-y-auto">
+			{@render requestRows()}
+		</div>
+	</div>
+{/if}
 <!-- The pill floats over the list, so both sit in one positioned box. `pb-12` is the pill's height
      plus its offset, so at the end of the list it covers no row (#380). dragScroll: reordering
      across a queue taller than the panel needs the edges to pull. -->
@@ -384,7 +479,7 @@
 		{#if view.rows.length}
 			{@render rows(view.rows, wins[0])}
 			<!-- Said once, where the list stops, rather than leaving it to look unfinished. -->
-			{#if canEdit && !left.count && !view.autoplay.length && !prefs.autoplay && (playback.queue.repeat ?? 'off') === 'off'}
+			{#if canEdit && !left.count && !view.autoplay.length && !pendingRequests.length && !prefs.autoplay && (playback.queue.repeat ?? 'off') === 'off'}
 				<p class="px-2 pt-3 pb-1 text-xs text-muted-foreground" in:fade={{ duration: 150 }}>
 					{t('player.queue_ends')}
 				</p>
@@ -400,7 +495,7 @@
 				</div>
 				{@render rows(view.autoplay, wins[1])}
 			{/if}
-		{:else}
+		{:else if !pendingRequests.length}
 			<p class="p-4 text-sm text-muted-foreground">{t('player.empty_queue')}</p>
 		{/if}
 	</div>

@@ -305,6 +305,11 @@
 		"queue_ends": "The queue ends after this song.",
 		"clear_queue": "Clear Queue",
 		"empty_queue": "Queue is empty",
+		"request_badge": "Request",
+		"requested_songs": "Requested ({count})",
+		"requested_by": "Requested by {user}",
+		"approve_request": "Approve request",
+		"reject_request": "Reject request",
 		"play_next": "Play next",
 		"add_to_queue": "Add to queue",
 		"remove_from_queue": "Remove from queue",
@@ -1246,7 +1251,11 @@
 			"dismiss": "Dismiss",
 			"alone_hint": "Nobody else yet. Share the code above to fill the room.",
 			"copy_code": "Copy code",
-			"copied": "Copied"
+			"copied": "Copied",
+			"perm_listen_only": "Listen only",
+			"perm_request_songs": "Request songs",
+			"perm_control": "Control",
+			"perm_label": "Participant permission"
 		},
 		"new_playlist": {
 			"where": "Where to keep it",

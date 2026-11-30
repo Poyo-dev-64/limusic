@@ -13,7 +13,9 @@ use innertube::{
     MAIN_CLIENT,
 };
 use karaoke::cache::PinSlot;
-use listen_protocol::{Playback, PlaybackKind, RemoteAction, Track};
+use listen_protocol::{
+    GuestAction, ParticipantPermission, Playback, PlaybackKind, RemoteAction, Track,
+};
 use player::Player;
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::Mutex;
@@ -184,6 +186,22 @@ pub enum RepeatMode {
     Off,
     All,
     One,
+}
+
+tokio::task_local! {
+    /// True while applying a Listen Together `Control` guest action on the host, so
+    /// [`AppState::link_route`] acts on this room's player rather than another linked device.
+    static DELEGATED_LT: bool;
+}
+
+enum RowTarget<'a> {
+    Direct(usize),
+    Lt { index: usize, id: &'a str, queue_rev: u64 },
+}
+
+enum MoveTarget<'a> {
+    Direct(usize, usize),
+    Lt { from: usize, from_id: &'a str, to: usize, to_id: &'a str, queue_rev: u64 },
 }
 
 /// Which queue a background playlist walk ([`AppState::fill_playlist`]) is filling: the one that's
@@ -1519,10 +1537,20 @@ impl AppState {
         }) {
             return;
         }
-        if self.lt.is_guest().await {
-            // Guests follow the host; clicking a song adds it to the shared queue instead
-            // (Spotify-Jam-style). The host client auto-approves and stamps who added it.
-            self.lt.suggest(song_to_track(&seed)).await;
+        if let Some(perm) = self.guest_permission().await {
+            match perm {
+                ParticipantPermission::ListenOnly => self.emit_listen_only_hint(),
+                ParticipantPermission::RequestSongs => {
+                    if self.lt.suggest(song_to_track(&seed)).await {
+                        self.emit_notice(&format!("Requested {}", seed.title));
+                    }
+                }
+                ParticipantPermission::Control => {
+                    self.lt
+                        .send_guest_action(GuestAction::PlayTrack { track: song_to_track(&seed) })
+                        .await;
+                }
+            }
             return;
         }
         let gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1693,8 +1721,33 @@ impl AppState {
         }) {
             return;
         }
-        if self.lt.is_guest().await {
-            self.emit_guest_hint();
+        if let Some(perm) = self.guest_permission().await {
+            match perm {
+                ParticipantPermission::Control => {
+                    if let Some(s) = start {
+                        if !items.get(s).is_some_and(|item| {
+                            crate::listentogether::shareable(&song_to_track(item))
+                        }) {
+                            self.emit_notice("Local tracks cannot be played for the room.");
+                            return;
+                        }
+                    }
+                    let (tracks, start) = remote_list(&items, start);
+                    if !tracks.is_empty() {
+                        self.lt
+                            .send_guest_action(GuestAction::PlayTracks {
+                                tracks,
+                                start,
+                                source_id,
+                                source_name,
+                                shuffle,
+                            })
+                            .await;
+                    }
+                }
+                ParticipantPermission::ListenOnly => self.emit_listen_only_hint(),
+                ParticipantPermission::RequestSongs => self.emit_guest_hint(),
+            }
             return;
         }
         // A mix has no "rest of the playlist" worth walking (see `is_mix`) — drop the token.
@@ -2045,8 +2098,17 @@ impl AppState {
             let _ = self.app.emit("playback-state", if playing { "playing" } else { "paused" });
             return;
         }
-        if self.lt.is_guest().await {
-            return; // guest playback is host-driven
+        if let Some(perm) = self.guest_permission().await {
+            match perm {
+                ParticipantPermission::ListenOnly => self.emit_listen_only_hint(),
+                ParticipantPermission::RequestSongs => {
+                    self.emit_guest_hint();
+                }
+                ParticipantPermission::Control => {
+                    self.lt.send_guest_action(GuestAction::TogglePlay).await;
+                }
+            }
+            return;
         }
         if self.player.is_idle() {
             let (idx, has_items) = {
@@ -2077,19 +2139,52 @@ impl AppState {
         }) {
             return;
         }
-        if self.lt.is_guest().await {
-            self.emit_guest_hint(); // guest playback is host-driven
+        if let Some(perm) = self.guest_permission().await {
+            match perm {
+                ParticipantPermission::ListenOnly => self.emit_listen_only_hint(),
+                ParticipantPermission::RequestSongs => self.emit_guest_hint(),
+                ParticipantPermission::Control => {
+                    let target = {
+                        let q = self.queue.lock().await;
+                        q.items
+                            .get(index)
+                            .map(|s| (s.video_id.clone(), lt_queue_rev(&q.items, q.current)))
+                    };
+                    if let Some((id, queue_rev)) = target {
+                        self.lt
+                            .send_guest_action(GuestAction::PlayIndex { index, id, queue_rev })
+                            .await;
+                    }
+                }
+            }
             return;
         }
-        let gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let video_id = {
+        self.play_index_target(RowTarget::Direct(index), start).await;
+    }
+
+    async fn play_index_target(
+        self: &std::sync::Arc<Self>,
+        target: RowTarget<'_>,
+        start: Option<f64>,
+    ) {
+        let (gen, video_id) = {
             let mut q = self.queue.lock().await;
+            let index = match target {
+                RowTarget::Direct(i) => i,
+                RowTarget::Lt { index, id, queue_rev } => {
+                    match resolve_lt_row(&q.items, q.current, index, id, queue_rev, false) {
+                        Some(i) => i,
+                        None => return,
+                    }
+                }
+            };
             if index >= q.items.len() {
                 return;
             }
+            let gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
             q.seek_to(index);
             q.lookahead_loaded = None;
-            q.items[index].video_id.clone()
+            (gen, q.items[index].video_id.clone())
         };
         if let Some(pos) = start.filter(|s| s.is_finite() && *s > 0.0) {
             *self.pending_seek.lock().unwrap() = Some((video_id.clone(), pos));
@@ -2115,8 +2210,13 @@ impl AppState {
     /// row trades its id for its `counterpart` and keeps the old one there, so the switch goes back
     /// the same way. The reload is the failed-track retry's (`on_track_failed`).
     pub async fn switch_version(self: &std::sync::Arc<Self>) {
-        if self.lt.is_guest().await {
-            self.emit_guest_hint();
+        if let Some(perm) = self.guest_permission().await {
+            match perm {
+                ParticipantPermission::ListenOnly => self.emit_listen_only_hint(),
+                ParticipantPermission::RequestSongs | ParticipantPermission::Control => {
+                    self.emit_guest_hint();
+                }
+            }
             return;
         }
         {
@@ -3954,6 +4054,16 @@ impl AppState {
         if self.link_route(|_| Some(RemoteAction::Next)) {
             return;
         }
+        if let Some(perm) = self.guest_permission().await {
+            match perm {
+                ParticipantPermission::ListenOnly => self.emit_listen_only_hint(),
+                ParticipantPermission::RequestSongs => self.emit_guest_hint(),
+                ParticipantPermission::Control => {
+                    self.lt.send_guest_action(GuestAction::Next).await;
+                }
+            }
+            return;
+        }
         self.next_in_queue_local().await;
     }
 
@@ -3991,7 +4101,17 @@ impl AppState {
         if self.link_route(|_| Some(RemoteAction::Previous)) {
             return;
         }
-        if self.current_position() > PREV_REWIND_SECS && !self.lt.is_guest().await {
+        if let Some(perm) = self.guest_permission().await {
+            match perm {
+                ParticipantPermission::ListenOnly => self.emit_listen_only_hint(),
+                ParticipantPermission::RequestSongs => self.emit_guest_hint(),
+                ParticipantPermission::Control => {
+                    self.lt.send_guest_action(GuestAction::Previous).await;
+                }
+            }
+            return;
+        }
+        if self.current_position() > PREV_REWIND_SECS {
             let _ = self.user_seek(0.0).await;
             return;
         }
@@ -4117,12 +4237,27 @@ impl AppState {
             .emit("playback-error", serde_json::json!({ "videoId": video_id, "message": message }));
     }
 
-    /// Guest tried a host-only playback action — explain instead of silently ignoring.
+    /// Guest tried a playback action without control permission — explain instead of silently ignoring.
     fn emit_guest_hint(&self) {
         let _ = self.app.emit(
             "playback-notice",
-            serde_json::json!({ "message": "The host controls playback — click a song to add it to the session queue" }),
+            serde_json::json!({ "message": "The host controls playback — click a song to request it" }),
         );
+    }
+
+    fn emit_listen_only_hint(&self) {
+        let _ = self.app.emit(
+            "playback-notice",
+            serde_json::json!({ "message": "You are in listen-only mode." }),
+        );
+    }
+
+    async fn guest_permission(&self) -> Option<ParticipantPermission> {
+        if self.lt.is_guest().await {
+            Some(self.lt.my_permission().await)
+        } else {
+            None
+        }
     }
 
     /// A transient toast. Same channel as [`Self::emit_skip`], for messages that phrase themselves.
@@ -4807,6 +4942,13 @@ impl AppState {
             self.lastfm.set_track(&item);
             self.lastfm.set_duration(duration);
         }
+        // Repeat-one loops locally in mpv on the host without invoking `start_current` or
+        // `on_track_ended`, so broadcast a synchronized restart at each loop boundary.
+        if self.lt.is_host().await {
+            if let Some(p) = self.current_change_track(0, true).await {
+                self.lt.broadcast_playback(p).await;
+            }
+        }
     }
 
     /// Flush the latest known position to the DB immediately (e.g. on pause), and the time heard
@@ -4900,6 +5042,8 @@ impl AppState {
             // assuming this means the room is over.
             SyncCommand::Release => {
                 self.apply_crossfade().await;
+                let repeat = self.queue.lock().await.repeat;
+                let _ = self.player.set_loop_file(repeat == RepeatMode::One);
                 // Guests never prime, so whoever stops being one (promoted, or out of the room)
                 // has no gapless next track, and a new host's first track change would otherwise
                 // be a reload with a gap.
@@ -4924,13 +5068,22 @@ impl AppState {
                 let _ = self.player.seek(position_ms as f64 / 1000.0);
             }
             SyncCommand::SyncQueue { queue } => self.lt_mirror_queue(queue).await,
-            SyncCommand::GuestAdd { track } => self.lt_enqueue_track(track).await,
+            SyncCommand::SetRepeat { mode } => self.lt_apply_repeat(&mode).await,
+            SyncCommand::GuestAction { gen, from_username, action } => {
+                self.lt_apply_guest_action(gen, from_username, action).await;
+            }
         }
     }
 
     /// Guest: apply a full room-state snapshot (join / reconnect / re-sync). If the current track is
     /// already loaded, just correct the position + play state (no reload blip); otherwise load it.
     async fn lt_apply_state(&self, state: listen_protocol::RoomState) {
+        match state.repeat.as_deref() {
+            Some(mode) => self.lt_apply_repeat(mode).await,
+            None => {
+                let _ = self.player.set_loop_file(false);
+            }
+        }
         let Some(track) = state.current_track else {
             // The host isn't playing anything yet. Whatever the guest had on would otherwise keep
             // going, with every transport control locked while they're in the room.
@@ -5116,6 +5269,44 @@ impl AppState {
         let _ = self.player.pause();
     }
 
+    /// Guest: mirror the host's repeat mode into our local queue state and mpv's `loop-file`
+    /// flag so stale repeat-one state from before joining never traps the guest.
+    async fn lt_apply_repeat(&self, mode: &str) {
+        let Ok(repeat) =
+            serde_json::from_value::<RepeatMode>(serde_json::Value::String(mode.into()))
+        else {
+            return;
+        };
+        let _ = self.player.set_loop_file(repeat == RepeatMode::One);
+        let changed = {
+            let mut q = self.queue.lock().await;
+            if q.repeat == repeat {
+                false
+            } else {
+                q.repeat = repeat;
+                true
+            }
+        };
+        if changed {
+            self.emit_queue().await;
+        }
+    }
+
+    async fn lt_broadcast_repeat(&self) {
+        if !self.lt.is_host().await {
+            return;
+        }
+        let repeat = self.queue.lock().await.repeat;
+        let Some(mode) =
+            serde_json::to_value(repeat).ok().and_then(|v| v.as_str().map(String::from))
+        else {
+            return;
+        };
+        let mut p = Playback::new(PlaybackKind::SetRepeat);
+        p.repeat = Some(mode);
+        self.lt.broadcast_playback(p).await;
+    }
+
     /// Broadcast the current track + upcoming queue as a ChangeTrack: to the device link (through
     /// its send rule) and, when hosting, to the Listen Together room.
     async fn lt_broadcast_current_track(&self, position_ms: i64, playing: bool) {
@@ -5213,6 +5404,7 @@ impl AppState {
         // from it would tell guests to play a song the host has paused.
         let playing = self.is_playing.load(Ordering::Relaxed);
         self.lt_broadcast_current_track(position_ms, playing).await;
+        self.lt_broadcast_repeat().await;
     }
 
     /// Broadcast play/pause with the live position. Called on a pause press (the pump's `Paused`
@@ -5246,8 +5438,15 @@ impl AppState {
             let _ = self.app.emit("position", serde_json::json!({ "position": position.max(0.0) }));
             return Ok(());
         }
-        if self.lt.is_guest().await {
-            return Ok(()); // guests can't scrub — the host controls the timeline
+        if let Some(perm) = self.guest_permission().await {
+            if perm == ParticipantPermission::Control {
+                self.lt
+                    .send_guest_action(GuestAction::Seek {
+                        position_ms: (position.max(0.0) * 1000.0) as i64,
+                    })
+                    .await;
+            }
+            return Ok(());
         }
         if self.player.is_idle() {
             // Nothing loaded to seek, as with a track restored at launch: move where it will
@@ -5275,6 +5474,16 @@ impl AppState {
         if self.link_route(|v| {
             Some(RemoteAction::SetShuffle { on: !v.status.as_ref().is_some_and(|s| s.shuffle) })
         }) {
+            return;
+        }
+        if let Some(perm) = self.guest_permission().await {
+            match perm {
+                ParticipantPermission::ListenOnly => self.emit_listen_only_hint(),
+                ParticipantPermission::RequestSongs => self.emit_guest_hint(),
+                ParticipantPermission::Control => {
+                    self.lt.send_guest_action(GuestAction::ToggleShuffle).await;
+                }
+            }
             return;
         }
         self.change_shuffle(|cur, dynamic_allowed| match cur {
@@ -5357,11 +5566,35 @@ impl AppState {
         }) {
             return;
         }
+        if let Some(perm) = self.guest_permission().await {
+            match perm {
+                ParticipantPermission::ListenOnly => self.emit_listen_only_hint(),
+                ParticipantPermission::RequestSongs => self.emit_guest_hint(),
+                ParticipantPermission::Control => {
+                    if let Some(mode) =
+                        serde_json::to_value(mode).ok().and_then(|v| v.as_str().map(String::from))
+                    {
+                        self.lt.send_guest_action(GuestAction::SetRepeat { mode }).await;
+                    }
+                }
+            }
+            return;
+        }
         self.update_repeat(|_| mode).await;
     }
 
     /// Advance repeat mode Off -> All -> One -> Off (the global hotkey; the UI cycles itself).
     pub async fn cycle_repeat(self: &std::sync::Arc<Self>) {
+        if let Some(perm) = self.guest_permission().await {
+            match perm {
+                ParticipantPermission::ListenOnly => self.emit_listen_only_hint(),
+                ParticipantPermission::RequestSongs => self.emit_guest_hint(),
+                ParticipantPermission::Control => {
+                    self.lt.send_guest_action(GuestAction::CycleRepeat).await;
+                }
+            }
+            return;
+        }
         self.update_repeat(|mode| match mode {
             RepeatMode::Off => RepeatMode::All,
             RepeatMode::All => RepeatMode::One,
@@ -5390,6 +5623,7 @@ impl AppState {
         self.persist_queue().await;
         // Repeat-all newly on while playing the last track: the wrap target needs priming.
         self.prime_lookahead(self.generation.load(Ordering::SeqCst)).await;
+        self.lt_broadcast_repeat().await;
     }
 
     /// "Play next" from a ⋯ menu: the tracks land at the "up next" boundary — right after the
@@ -5441,10 +5675,35 @@ impl AppState {
         }) {
             return;
         }
-        if self.lt.is_guest().await {
-            // A guest owns no queue: every track goes to the host as its own suggestion, in order.
-            for item in items {
-                self.lt.suggest(song_to_track(&item)).await;
+        if let Some(perm) = self.guest_permission().await {
+            match perm {
+                ParticipantPermission::ListenOnly => self.emit_listen_only_hint(),
+                ParticipantPermission::RequestSongs => {
+                    let mut count = 0usize;
+                    let mut last_title = None;
+                    for item in &items {
+                        let title = item.title.clone();
+                        if self.lt.suggest(song_to_track(item)).await {
+                            last_title = Some(title);
+                            count += 1;
+                        }
+                    }
+                    if count == 1 {
+                        if let Some(title) = last_title {
+                            self.emit_notice(&format!("Requested {title}"));
+                        }
+                    } else if count > 1 {
+                        self.emit_notice(&format!("Requested {count} songs"));
+                    }
+                }
+                ParticipantPermission::Control => {
+                    let (tracks, _) = remote_list(&items, None);
+                    if !tracks.is_empty() {
+                        self.lt
+                            .send_guest_action(GuestAction::Enqueue { tracks, next, from })
+                            .await;
+                    }
+                }
             }
             return;
         }
@@ -5478,6 +5737,77 @@ impl AppState {
     /// `insert_queued` (the `Track` wire shape drops the nav ids solo adds keep).
     pub async fn lt_enqueue_track(self: &std::sync::Arc<Self>, track: Track) {
         self.insert_queued(vec![track_to_song(&track)], true, None).await;
+    }
+
+    /// Host: apply an action delegated by a `Control` participant.
+    async fn lt_apply_guest_action(
+        self: &std::sync::Arc<Self>,
+        gen: u64,
+        from_username: String,
+        action: GuestAction,
+    ) {
+        if !self.lt.is_host_gen(gen).await {
+            return;
+        }
+        DELEGATED_LT
+            .scope(true, async {
+                match action {
+                    GuestAction::PlayTrack { mut track } => {
+                        if crate::listentogether::shareable(&track) {
+                            track.queued_by = Some(from_username);
+                            self.play_song(track_to_song(&track)).await;
+                        }
+                    }
+                    GuestAction::PlayTracks { tracks, start, source_id, source_name, shuffle } => {
+                        let (mut items, start) = linkable_songs(&tracks, start);
+                        for item in &mut items {
+                            item.queued_by = Some(from_username.clone());
+                        }
+                        self.play_tracks(items, start, source_id, source_name, shuffle, None, None)
+                            .await;
+                    }
+                    GuestAction::Enqueue { tracks, next, from } => {
+                        let mut items = linkable_songs(&tracks, None).0;
+                        for item in &mut items {
+                            item.queued_by = Some(from_username.clone());
+                        }
+                        self.insert_queued(items, next, from).await;
+                    }
+                    GuestAction::PlayIndex { index, id, queue_rev } => {
+                        self.play_index_target(RowTarget::Lt { index, id: &id, queue_rev }, None)
+                            .await;
+                    }
+                    GuestAction::TogglePlay => self.resume_or_toggle().await,
+                    GuestAction::Seek { position_ms } => {
+                        let _ = self.user_seek(position_ms.max(0) as f64 / 1000.0).await;
+                    }
+                    GuestAction::Next => self.next_in_queue_local().await,
+                    GuestAction::Previous => self.prev_in_queue().await,
+                    GuestAction::RemoveFromQueue { index, id, queue_rev } => {
+                        self.remove_from_queue_target(RowTarget::Lt { index, id: &id, queue_rev })
+                            .await;
+                    }
+                    GuestAction::MoveInQueue { from, from_id, to, to_id, queue_rev } => {
+                        self.move_in_queue_target(MoveTarget::Lt {
+                            from,
+                            from_id: &from_id,
+                            to,
+                            to_id: &to_id,
+                            queue_rev,
+                        })
+                        .await;
+                    }
+                    GuestAction::ClearQueued => self.clear_queued().await,
+                    GuestAction::ToggleShuffle => self.toggle_shuffle().await,
+                    GuestAction::SetRepeat { mode } => {
+                        if let Ok(mode) = serde_json::from_value(serde_json::Value::String(mode)) {
+                            self.set_repeat(mode).await;
+                        }
+                    }
+                    GuestAction::CycleRepeat => self.cycle_repeat().await,
+                }
+            })
+            .await;
     }
 
     /// Splice a block of manually-queued tracks into the queue, then emit/persist/re-prime and (as
@@ -5601,6 +5931,22 @@ impl AppState {
         }) {
             return;
         }
+        if let Some(perm) = self.guest_permission().await {
+            if perm == ParticipantPermission::Control {
+                let target = {
+                    let q = self.queue.lock().await;
+                    q.items
+                        .get(index)
+                        .map(|s| (s.video_id.clone(), lt_queue_rev(&q.items, q.current)))
+                };
+                if let Some((id, queue_rev)) = target {
+                    self.lt
+                        .send_guest_action(GuestAction::RemoveFromQueue { index, id, queue_rev })
+                        .await;
+                }
+            }
+            return;
+        }
         self.remove_from_queue_local(index).await;
     }
 
@@ -5608,11 +5954,24 @@ impl AppState {
     /// failed lookahead and a blocked artist name a row here; routed, the index would land on
     /// whatever row of the phone's queue has it.
     async fn remove_from_queue_local(self: &std::sync::Arc<Self>, index: usize) {
+        self.remove_from_queue_target(RowTarget::Direct(index)).await;
+    }
+
+    async fn remove_from_queue_target(self: &std::sync::Arc<Self>, target: RowTarget<'_>) {
         if self.lt.is_guest().await {
             return;
         }
         let stale_lookahead = {
             let mut q = self.queue.lock().await;
+            let index = match target {
+                RowTarget::Direct(i) => i,
+                RowTarget::Lt { index, id, queue_rev } => {
+                    match resolve_lt_row(&q.items, q.current, index, id, queue_rev, true) {
+                        Some(i) => i,
+                        None => return,
+                    }
+                }
+            };
             if index >= q.items.len() || index == q.current {
                 return;
             }
@@ -5709,11 +6068,52 @@ impl AppState {
         }) {
             return;
         }
-        if self.lt.is_guest().await {
+        if let Some(perm) = self.guest_permission().await {
+            if perm == ParticipantPermission::Control {
+                let ids = {
+                    let q = self.queue.lock().await;
+                    let rev = lt_queue_rev(&q.items, q.current);
+                    q.items
+                        .get(from)
+                        .map(|s| s.video_id.clone())
+                        .zip(q.items.get(to).map(|s| s.video_id.clone()))
+                        .map(|(f, t)| (f, t, rev))
+                };
+                if let Some((from_id, to_id, queue_rev)) = ids {
+                    self.lt
+                        .send_guest_action(GuestAction::MoveInQueue {
+                            from,
+                            from_id,
+                            to,
+                            to_id,
+                            queue_rev,
+                        })
+                        .await;
+                }
+            }
             return;
         }
+        self.move_in_queue_target(MoveTarget::Direct(from, to)).await;
+    }
+
+    async fn move_in_queue_target(self: &std::sync::Arc<Self>, target: MoveTarget<'_>) {
         let stale_lookahead = {
             let mut q = self.queue.lock().await;
+            let (from, to) = match target {
+                MoveTarget::Direct(f, t) => (f, t),
+                MoveTarget::Lt { from, from_id, to, to_id, queue_rev } => {
+                    let Some(f) =
+                        resolve_lt_row(&q.items, q.current, from, from_id, queue_rev, true)
+                    else {
+                        return;
+                    };
+                    let Some(t) = resolve_lt_row(&q.items, q.current, to, to_id, queue_rev, true)
+                    else {
+                        return;
+                    };
+                    (f, t)
+                }
+            };
             let first = q.current + 1;
             if from < first || from >= q.items.len() || to < first || to >= q.items.len() {
                 return;
@@ -5751,6 +6151,12 @@ impl AppState {
     /// (the panel's Clear queue). Played/playing items and the playlist context stay.
     pub async fn clear_queued(self: &std::sync::Arc<Self>) {
         if self.link_route(|_| Some(RemoteAction::ClearQueued)) {
+            return;
+        }
+        if let Some(perm) = self.guest_permission().await {
+            if perm == ParticipantPermission::Control {
+                self.lt.send_guest_action(GuestAction::ClearQueued).await;
+            }
             return;
         }
         self.drop_upcoming(|item| item.queued || item.queued_end).await;
@@ -6026,7 +6432,7 @@ impl AppState {
     /// While the windows show another device, playback goes there: `action` picks what to send
     /// (nothing, for what it can't do). True when the call was the other device's.
     fn link_route(&self, action: impl FnOnce(&RemoteView) -> Option<RemoteAction>) -> bool {
-        if !self.showing_remote() {
+        if DELEGATED_LT.try_with(|v| *v).unwrap_or(false) || !self.showing_remote() {
             return false;
         }
         let Some(v) = self.link.remote_view() else { return false };
@@ -6258,6 +6664,50 @@ fn linkable_songs(tracks: &[Track], start: Option<usize>) -> (Vec<SongItem>, Opt
         out.push(track_to_song(t));
     }
     (out, at)
+}
+
+/// Revision hash of the shareable Listen Together window (`current` + up to 50 upcoming items)
+/// matching what [`current_change_track`] / [`lt_broadcast_queue`] send after `keep_shareable`.
+fn lt_queue_rev(items: &[SongItem], current: usize) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for item in items
+        .iter()
+        .skip(current)
+        .take(51)
+        .filter(|s| crate::listentogether::shareable(&song_to_track(s)))
+    {
+        item.video_id.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+/// Resolve a Listen Together guest's `(guest_index, video_id, queue_rev)` back to the host's
+/// queue index. Requiring `queue_rev` to match rejects stale clicks after concurrent queue edits
+/// (including duplicate video IDs or track advances), while skipping `LOCAL:` entries.
+fn resolve_lt_row(
+    items: &[SongItem],
+    current: usize,
+    guest_index: usize,
+    id: &str,
+    queue_rev: u64,
+    upcoming_only: bool,
+) -> Option<usize> {
+    if id.is_empty() || queue_rev != lt_queue_rev(items, current) {
+        return None;
+    }
+    let valid = |idx: usize| !upcoming_only || idx > current;
+    fn shareable_at(i: usize, s: &SongItem) -> Option<(usize, &str)> {
+        crate::listentogether::shareable(&song_to_track(s)).then_some((i, s.video_id.as_str()))
+    }
+    items
+        .iter()
+        .enumerate()
+        .skip(current)
+        .filter_map(|(i, s)| shareable_at(i, s))
+        .nth(guest_index)
+        .filter(|(idx, vid)| *vid == id && valid(*idx))
+        .map(|(idx, _)| idx)
 }
 
 fn track_to_song(t: &Track) -> SongItem {
@@ -7195,13 +7645,13 @@ mod tests {
     use super::{
         adopt_playlist_twins, adopt_twin, append_page, backfill_metadata, cache_horizon,
         drop_duplicates, enqueue_at, format_duration, freshen, get_url, guest_insert_index,
-        history_threshold, interleave_suggestions, is_mix, link_status, loudness_gain, merge_radio,
-        next_index, parse_duration_ms, persist_fingerprint, playlist_context, prefer_version,
-        prev_track_title, put_url, queue_fingerprint, radio_seed_for, remote_list,
-        remote_queue_json, retain_upcoming, shuffle_new_queue, shuffle_upcoming, splice_radio_into,
-        suggestion_anchor, swap_version, trim_played, twin_position, unshuffled, upcoming_queued,
-        QueueState, RepeatMode, Shuffle, VideoUrls, KEEP_PLAYED, LOCAL_PLAYLIST_PREFIX,
-        MAX_BOOST_DB,
+        history_threshold, interleave_suggestions, is_mix, link_status, loudness_gain,
+        lt_queue_rev, merge_radio, next_index, parse_duration_ms, persist_fingerprint,
+        playlist_context, prefer_version, prev_track_title, put_url, queue_fingerprint,
+        radio_seed_for, remote_list, remote_queue_json, resolve_lt_row, retain_upcoming,
+        shuffle_new_queue, shuffle_upcoming, splice_radio_into, suggestion_anchor, swap_version,
+        trim_played, twin_position, unshuffled, upcoming_queued, QueueState, RepeatMode, Shuffle,
+        VideoUrls, KEEP_PLAYED, LOCAL_PLAYLIST_PREFIX, MAX_BOOST_DB,
     };
 
     /// The whole point of the video-URL map is answering a reopen without a round trip, so a live
@@ -8647,5 +9097,42 @@ mod tests {
         let mut q = QueueState::default();
         q.keep_context(0.0);
         assert!(q.prev_context.is_none());
+    }
+
+    #[test]
+    fn resolve_lt_row_skips_local_and_rejects_mismatches() {
+        let items = vec![
+            song("aaaaaaaaaaa", None),
+            song("LOCAL:/music/local.mp3", None),
+            song("bbbbbbbbbbb", None),
+            song("ccccccccccc", None),
+        ];
+        let rev = lt_queue_rev(&items, 0);
+        // Guest mirrors [A, B, C] from host [A, LOCAL, B, C]: guest index 1 ("B") maps to host index 2.
+        assert_eq!(resolve_lt_row(&items, 0, 1, "bbbbbbbbbbb", rev, false), Some(2));
+        assert_eq!(resolve_lt_row(&items, 0, 1, "bbbbbbbbbbb", rev, true), Some(2));
+        // Wrong revision, wrong index/id, or empty id is rejected rather than hitting LOCAL or another row.
+        assert_eq!(resolve_lt_row(&items, 0, 1, "bbbbbbbbbbb", rev ^ 1, false), None);
+        assert_eq!(resolve_lt_row(&items, 2, 0, "bbbbbbbbbbb", rev, true), None);
+        assert_eq!(resolve_lt_row(&items, 0, 1, "zzzzzzzzzzz", rev, false), None);
+        assert_eq!(resolve_lt_row(&items, 0, 1, "", rev, false), None);
+
+        // Duplicate tracks: intervening insertion invalidates queue_rev so B1 is never mistaken for B2.
+        let dupes = vec![
+            song("aaaaaaaaaaa", None),
+            song("bbbbbbbbbbb", None),
+            song("bbbbbbbbbbb", None),
+            song("ccccccccccc", None),
+        ];
+        let dup_rev = lt_queue_rev(&dupes, 0);
+        assert_eq!(resolve_lt_row(&dupes, 0, 2, "bbbbbbbbbbb", dup_rev, true), Some(2));
+        let edited = vec![
+            song("aaaaaaaaaaa", None),
+            song("ddddddddddd", None),
+            song("bbbbbbbbbbb", None),
+            song("bbbbbbbbbbb", None),
+            song("ccccccccccc", None),
+        ];
+        assert_eq!(resolve_lt_row(&edited, 0, 2, "bbbbbbbbbbb", dup_rev, true), None);
     }
 }

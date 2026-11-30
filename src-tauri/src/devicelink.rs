@@ -764,6 +764,8 @@ impl LinkSession {
                 | ServerMessage::SuggestionReceived { .. }
                 | ServerMessage::SuggestionApproved { .. }
                 | ServerMessage::SuggestionRejected { .. }
+                | ServerMessage::PermissionChanged { .. }
+                | ServerMessage::GuestAction { .. }
                 | ServerMessage::Paired { .. } => return false,
             }
         }
@@ -822,6 +824,7 @@ fn apply_playback(room: &mut RoomState, p: &Playback, now_ms: i64) {
             }
         }
         PlaybackKind::SetVolume => room.volume = p.volume,
+        PlaybackKind::SetRepeat => room.repeat = p.repeat.clone(),
     }
 }
 

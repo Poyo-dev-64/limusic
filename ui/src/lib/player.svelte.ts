@@ -12,7 +12,7 @@ import type {
 	Rating,
 	SongItem
 } from './api';
-import { applyLtState, lt } from './lt.svelte';
+import { applyLtState, lt, myPermission } from './lt.svelte';
 import { applyLinkState, link } from './link.svelte';
 import { clearCached, invalidateCached, LIBRARY_SONGS_KEY } from './pagecache';
 import * as pl from './personal';
@@ -1578,7 +1578,7 @@ export async function enqueue(
 		toast.error(String(e));
 		return;
 	}
-	if (lt.role === 'guest') return;
+	if (lt.role === 'guest' && myPermission() !== 'control') return;
 	const n = items.length;
 	if (next)
 		toast.success(n === 1 ? t('toasts.playing_next_one') : t('toasts.playing_next', { count: n }));

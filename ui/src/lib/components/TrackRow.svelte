@@ -14,7 +14,7 @@
 	import type { SongItem } from '$lib/api';
 	import { thumb } from '$lib/thumb';
 	import { SuggestedIcon } from '$lib/shuffleIcons';
-	import { lt } from '$lib/lt.svelte';
+	import { lt, myPermission } from '$lib/lt.svelte';
 	import { goto } from '$app/navigation';
 	import { anySaved, isLiked, openAddManyToPlaylist, ratingOf, savedPlaylists, toast, toggleRating } from '$lib/player.svelte';
 	import { addedLabel, addedTitle, CELL, END, TITLE, type TrackColumn } from '$lib/trackcolumns';
@@ -112,9 +112,9 @@
 	const suggestedMark = $derived(!!song.suggested && queueIndex !== undefined);
 	const suggestedId = `${selectionDescriptionId}-suggested`;
 
-	// In a session as guest, clicking a song adds it to the shared queue instead of playing it —
+	// In a session as request-only guest, clicking a song requests it instead of playing it —
 	// reflect that in the hover icon + label so the row doesn't lie.
-	const guestAdd = $derived(lt.role === 'guest');
+	const guestAdd = $derived(lt.role === 'guest' && myPermission() === 'request_songs');
 	// Only in select mode: at rest the row is a plain click-to-play row, with no checkbox and no
 	// Space/click rebinding.
 	const selectable = $derived(!!selection?.active && selectionKey !== undefined);

@@ -1603,6 +1603,7 @@ pub fn run() {
             commands::lt_reject_join,
             commands::lt_kick,
             commands::lt_transfer_host,
+            commands::lt_set_permission,
             commands::lt_suggest,
             commands::lt_approve_suggestion,
             commands::lt_reject_suggestion,

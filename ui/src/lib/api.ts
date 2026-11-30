@@ -1733,11 +1733,14 @@ export interface ListenBrainzProfile {
 export const listenbrainzProfile = () => invoke<ListenBrainzProfile | null>('listenbrainz_profile');
 
 // --- Listen Together (context/19) -----------------------------------------------------------
+export type LtPermission = 'listen_only' | 'request_songs' | 'control';
+
 export interface LtUser {
 	user_id: string;
 	username: string;
 	is_host: boolean;
 	is_connected: boolean;
+	permission?: LtPermission;
 }
 export interface LtTrack {
 	id: string;
@@ -1771,6 +1774,8 @@ export interface LtState {
 	defaultServerUrl: string;
 	/** Host: join requests are approved without asking. A saved preference. */
 	autoAdmit: boolean;
+	/** Effective permission of this client in the room ('control' for host / outside a room). */
+	myPermission?: LtPermission;
 	users: LtUser[];
 	currentTrack: LtTrack | null;
 	queue: LtTrack[];
@@ -1789,6 +1794,8 @@ export const ltApproveJoin = (userId: string) => invoke<void>('lt_approve_join',
 export const ltRejectJoin = (userId: string) => invoke<void>('lt_reject_join', { userId });
 export const ltKick = (userId: string) => invoke<void>('lt_kick', { userId });
 export const ltTransferHost = (userId: string) => invoke<void>('lt_transfer_host', { userId });
+export const ltSetPermission = (userId: string, permission: LtPermission) =>
+	invoke<void>('lt_set_permission', { userId, permission });
 export const ltApproveSuggestion = (id: string) => invoke<void>('lt_approve_suggestion', { id });
 export const ltRejectSuggestion = (id: string) => invoke<void>('lt_reject_suggestion', { id });
 export const ltRequestSync = () => invoke<void>('lt_request_sync');

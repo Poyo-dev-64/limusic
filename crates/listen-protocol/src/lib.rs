@@ -27,6 +27,22 @@ pub struct Track {
     pub queued_by: Option<String>,
 }
 
+/// What a non-host participant in a Listen Together room is allowed to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParticipantPermission {
+    ListenOnly,
+    #[default]
+    RequestSongs,
+    Control,
+}
+
+impl ParticipantPermission {
+    pub fn is_default(&self) -> bool {
+        *self == Self::RequestSongs
+    }
+}
+
 /// A room participant.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct User {
@@ -34,6 +50,8 @@ pub struct User {
     pub username: String,
     pub is_host: bool,
     pub is_connected: bool,
+    #[serde(default, skip_serializing_if = "ParticipantPermission::is_default")]
+    pub permission: ParticipantPermission,
 }
 
 /// The authoritative shared state the server owns and syncs to everyone.
@@ -50,6 +68,13 @@ pub struct RoomState {
     pub last_update_ms: i64,
     pub volume: f64,
     pub queue: Vec<Track>,
+    /// Pending requested songs, visible (greyed out) in every participant's queue until approved
+    /// or rejected by the host.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suggestions: Vec<Suggestion>,
+    /// Authoritative queue repeat mode (`"off"` | `"all"` | `"one"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeat: Option<String>,
 }
 
 impl RoomState {
@@ -68,12 +93,70 @@ impl RoomState {
 }
 
 /// A pending track suggestion from a guest, awaiting host approval.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Suggestion {
     pub id: String,
     pub from_user_id: String,
     pub from_username: String,
     pub track: Track,
+}
+
+/// A playback or queue control sent by a `PlaySongs` participant to the host.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum GuestAction {
+    PlayTrack {
+        track: Track,
+    },
+    PlayTracks {
+        tracks: Vec<Track>,
+        #[serde(default)]
+        start: Option<usize>,
+        #[serde(default)]
+        source_id: Option<String>,
+        #[serde(default)]
+        source_name: Option<String>,
+        #[serde(default)]
+        shuffle: bool,
+    },
+    Enqueue {
+        tracks: Vec<Track>,
+        next: bool,
+        #[serde(default)]
+        from: Option<String>,
+    },
+    PlayIndex {
+        index: usize,
+        id: String,
+        #[serde(default)]
+        queue_rev: u64,
+    },
+    TogglePlay,
+    Seek {
+        position_ms: i64,
+    },
+    Next,
+    Previous,
+    RemoveFromQueue {
+        index: usize,
+        id: String,
+        #[serde(default)]
+        queue_rev: u64,
+    },
+    MoveInQueue {
+        from: usize,
+        from_id: String,
+        to: usize,
+        to_id: String,
+        #[serde(default)]
+        queue_rev: u64,
+    },
+    ClearQueued,
+    ToggleShuffle,
+    SetRepeat {
+        mode: String,
+    },
+    CycleRepeat,
 }
 
 /// What kind of playback action this is. Flat struct (below) mirrors Metrolist's
@@ -88,6 +171,7 @@ pub enum PlaybackKind {
     ChangeTrack,
     SyncQueue,
     SetVolume,
+    SetRepeat,
 }
 
 /// The core sync payload. Host → server → all clients. Only the fields relevant to `kind` are set.
@@ -108,6 +192,8 @@ pub struct Playback {
     pub playing: bool,
     #[serde(default)]
     pub volume: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeat: Option<String>,
 }
 
 impl Playback {
@@ -120,6 +206,7 @@ impl Playback {
             queue: None,
             playing: false,
             volume: 0.0,
+            repeat: None,
         }
     }
     pub fn at(kind: PlaybackKind, position_ms: i64) -> Self {
@@ -303,6 +390,15 @@ pub enum ClientMessage {
     RejectSuggestion {
         id: String,
     },
+    /// Host: set a participant's permission level.
+    SetPermission {
+        user_id: String,
+        permission: ParticipantPermission,
+    },
+    /// `PlaySongs` guest: ask the host to apply a playback or queue action for the room.
+    GuestAction {
+        action: GuestAction,
+    },
     /// Pull the current authoritative state (drift correction / after reconnect).
     RequestSync,
     /// Keepalive.
@@ -392,6 +488,15 @@ pub enum ServerMessage {
         id: String,
         reason: String,
     },
+    PermissionChanged {
+        user_id: String,
+        permission: ParticipantPermission,
+    },
+    GuestAction {
+        from_user_id: String,
+        from_username: String,
+        action: GuestAction,
+    },
     Kicked {
         reason: String,
     },
@@ -458,6 +563,7 @@ mod tests {
             queue: Some(vec![]),
             playing: true,
             volume: 0.0,
+            repeat: None,
         };
         let msg = ClientMessage::Playback(p);
         let json = msg.to_json();
@@ -536,6 +642,7 @@ mod tests {
                         username: "fedora".into(),
                         is_host: false,
                         is_connected: true,
+                        permission: ParticipantPermission::default(),
                     }],
                     volume: 1.0,
                     ..Default::default()
@@ -751,5 +858,122 @@ mod tests {
         )
         .unwrap();
         assert!(old.shuffle && !old.dynamic && !old.items[0].suggested);
+    }
+
+    #[test]
+    fn permission_and_guest_action_roundtrip() {
+        for perm in [
+            ParticipantPermission::ListenOnly,
+            ParticipantPermission::RequestSongs,
+            ParticipantPermission::Control,
+        ] {
+            let msg = ClientMessage::SetPermission { user_id: "u1".into(), permission: perm };
+            let json = msg.to_json();
+            match serde_json::from_str::<ClientMessage>(&json).unwrap() {
+                ClientMessage::SetPermission { user_id, permission } => {
+                    assert_eq!(user_id, "u1");
+                    assert_eq!(permission, perm);
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+
+            let srv = ServerMessage::PermissionChanged { user_id: "u1".into(), permission: perm };
+            let sjson = srv.to_json();
+            match serde_json::from_str::<ServerMessage>(&sjson).unwrap() {
+                ServerMessage::PermissionChanged { user_id, permission } => {
+                    assert_eq!(user_id, "u1");
+                    assert_eq!(permission, perm);
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+
+        // Default user skips permission on the wire; non-default serializes it; missing defaults to RequestSongs.
+        let u_old: User = serde_json::from_str(
+            r#"{"user_id":"u1","username":"Ann","is_host":false,"is_connected":true}"#,
+        )
+        .unwrap();
+        assert_eq!(u_old.permission, ParticipantPermission::RequestSongs);
+        assert!(!serde_json::to_string(&u_old).unwrap().contains("permission"));
+
+        let actions = [
+            GuestAction::PlayTrack { track: track() },
+            GuestAction::PlayTracks {
+                tracks: vec![track()],
+                start: Some(0),
+                source_id: Some("PL1".into()),
+                source_name: Some("Mix".into()),
+                shuffle: true,
+            },
+            GuestAction::Enqueue { tracks: vec![track()], next: true, from: Some("Album".into()) },
+            GuestAction::PlayIndex { index: 2, id: "a".into(), queue_rev: 42 },
+            GuestAction::TogglePlay,
+            GuestAction::Seek { position_ms: 1234 },
+            GuestAction::Next,
+            GuestAction::Previous,
+            GuestAction::RemoveFromQueue { index: 1, id: "b".into(), queue_rev: 42 },
+            GuestAction::MoveInQueue {
+                from: 2,
+                from_id: "b".into(),
+                to: 1,
+                to_id: "c".into(),
+                queue_rev: 42,
+            },
+            GuestAction::ClearQueued,
+            GuestAction::ToggleShuffle,
+            GuestAction::SetRepeat { mode: "all".into() },
+            GuestAction::CycleRepeat,
+        ];
+        for action in actions {
+            let cm = ClientMessage::GuestAction { action: action.clone() };
+            let json = cm.to_json();
+            match serde_json::from_str::<ClientMessage>(&json).unwrap() {
+                ClientMessage::GuestAction { action: back } => assert_eq!(back, action),
+                other => panic!("unexpected {other:?}"),
+            }
+            let sm = ServerMessage::GuestAction {
+                from_user_id: "u2".into(),
+                from_username: "Bob".into(),
+                action: action.clone(),
+            };
+            let sjson = sm.to_json();
+            match serde_json::from_str::<ServerMessage>(&sjson).unwrap() {
+                ServerMessage::GuestAction { from_user_id, from_username, action: back } => {
+                    assert_eq!(from_user_id, "u2");
+                    assert_eq!(from_username, "Bob");
+                    assert_eq!(back, action);
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+
+        let mut rs = RoomState::default();
+        assert!(!serde_json::to_string(&rs).unwrap().contains("suggestions"));
+        assert!(!serde_json::to_string(&rs).unwrap().contains("repeat"));
+        rs.suggestions.push(Suggestion {
+            id: "s1".into(),
+            from_user_id: "u2".into(),
+            from_username: "Bob".into(),
+            track: track(),
+        });
+        rs.repeat = Some("one".into());
+        let rs_json = serde_json::to_string(&rs).unwrap();
+        assert!(rs_json.contains("suggestions"));
+        assert!(rs_json.contains("\"repeat\":\"one\""));
+        let rs_back: RoomState = serde_json::from_str(&rs_json).unwrap();
+        assert_eq!(rs_back.suggestions.len(), 1);
+        assert_eq!(rs_back.suggestions[0].id, "s1");
+        assert_eq!(rs_back.repeat.as_deref(), Some("one"));
+
+        let mut pb = Playback::new(PlaybackKind::SetRepeat);
+        pb.repeat = Some("all".into());
+        let pb_json = ServerMessage::SyncPlayback(pb).to_json();
+        match serde_json::from_str::<ServerMessage>(&pb_json).unwrap() {
+            ServerMessage::SyncPlayback(p) => {
+                assert_eq!(p.kind, PlaybackKind::SetRepeat);
+                assert_eq!(p.repeat.as_deref(), Some("all"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
     }
 }

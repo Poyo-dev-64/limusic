@@ -1,5 +1,6 @@
 <script lang="ts">
 	import * as Dialog from '$lib/components/ui/dialog';
+	import * as Select from '$lib/components/ui/select';
 	import { Button } from '$lib/components/ui/button';
 	import { Input } from '$lib/components/ui/input';
 	import { Switch } from '$lib/components/ui/switch';
@@ -21,7 +22,7 @@
 	import * as api from '$lib/api';
 	import { copyText } from '$lib/clipboard';
 	import { ui, toast } from '$lib/player.svelte';
-	import { lt } from '$lib/lt.svelte';
+	import { applyLtState, lt, myPermission, userPermission } from '$lib/lt.svelte';
 	import { t } from '$lib/i18n.svelte';
 	import { makeInvite, parseInvite } from '$lib/invite';
 
@@ -42,6 +43,7 @@
 			serverUrl = lt.serverUrl;
 			showServer = false;
 			copied = false;
+			api.ltGetState().then(applyLtState).catch(() => {});
 		}
 	});
 
@@ -69,6 +71,17 @@
 	/** First letter of a display name, for the participant circles. */
 	function initial(username: string): string {
 		return (username.trim()[0] ?? '?').toUpperCase();
+	}
+
+	function permissionLabel(p: api.LtPermission): string {
+		switch (p) {
+			case 'listen_only':
+				return t('dialogs.listen_together.perm_listen_only');
+			case 'control':
+				return t('dialogs.listen_together.perm_control');
+			default:
+				return t('dialogs.listen_together.perm_request_songs');
+		}
 	}
 
 	/** The default is stored as empty, so typing it in by hand still mints bare invites. */
@@ -391,6 +404,41 @@
 									</span>
 									{#if u.is_host}
 										<HugeiconsIcon icon={CrownIcon} class="h-3.5 w-3.5 shrink-0 text-amber-500" />
+									{:else if isHost}
+										<Select.Root
+											type="single"
+											value={userPermission(u)}
+											onValueChange={(val) =>
+												api.ltSetPermission(u.user_id, val as api.LtPermission)}
+										>
+											<Select.Trigger
+												size="sm"
+												class="h-7 shrink-0 cursor-pointer px-2.5 text-xs"
+												aria-label={t('dialogs.listen_together.perm_label')}
+											>
+												{permissionLabel(userPermission(u))}
+											</Select.Trigger>
+											<Select.Content align="end">
+												<Select.Item
+													value="listen_only"
+													label={t('dialogs.listen_together.perm_listen_only')}
+												/>
+												<Select.Item
+													value="request_songs"
+													label={t('dialogs.listen_together.perm_request_songs')}
+												/>
+												<Select.Item
+													value="control"
+													label={t('dialogs.listen_together.perm_control')}
+												/>
+											</Select.Content>
+										</Select.Root>
+									{:else}
+										<span
+											class="shrink-0 rounded-full bg-muted px-2 py-0.5 text-[11px] text-muted-foreground"
+										>
+											{permissionLabel(u.user_id === lt.myId ? myPermission() : (u.permission ?? 'request_songs'))}
+										</span>
 									{/if}
 									{#if isHost && u.user_id !== lt.myId}
 										<!-- Revealed on hover, but always in the tab order and always named. -->

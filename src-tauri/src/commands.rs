@@ -2914,16 +2914,24 @@ pub async fn lt_transfer_host(state: St<'_>, user_id: String) -> Result<(), Stri
     Ok(())
 }
 
-/// Guest: send a track to the session queue (auto-approved by the host client, which stamps
-/// who added it).
+#[tauri::command]
+pub async fn lt_set_permission(
+    state: St<'_>,
+    user_id: String,
+    permission: listen_protocol::ParticipantPermission,
+) -> Result<(), String> {
+    state.lt.set_permission(user_id, permission).await;
+    Ok(())
+}
+
+/// Guest: request a track for the host to approve into the session queue.
 #[tauri::command]
 pub async fn lt_suggest(state: St<'_>, item: SongItem) -> Result<(), String> {
     state.lt.suggest(crate::state::song_to_track(&item)).await;
     Ok(())
 }
 
-/// Host: approve a suggestion — add it to the real queue and notify the suggester. (Unused since
-/// guest adds auto-approve, kept for a future "require approval" setting.)
+/// Host: approve a request — add it to the real queue and notify everyone in the room.
 #[tauri::command]
 pub async fn lt_approve_suggestion(state: St<'_>, id: String) -> Result<(), String> {
     if let Some(track) = state.lt.approve_suggestion(id).await {

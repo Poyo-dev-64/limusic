@@ -14,7 +14,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_util::{SinkExt, StreamExt};
 use listen_protocol::{
-    ClientMessage, Playback, PlaybackKind, RoomState, ServerMessage, Suggestion, Track, User,
+    ClientMessage, ParticipantPermission, Playback, PlaybackKind, RoomState, ServerMessage,
+    Suggestion, Track, User,
 };
 use rand::Rng;
 use tokio::net::{TcpListener, TcpStream};
@@ -30,6 +31,8 @@ const HOST_GRACE: Duration = Duration::from_secs(20);
 /// How often expired slots and hosts are swept. Bounds how late a handoff can be.
 const SWEEP_EVERY: Duration = Duration::from_secs(5);
 const MAX_USERS_PER_ROOM: usize = 50;
+/// Maximum pending song requests kept per room.
+const MAX_SUGGESTIONS: usize = 100;
 /// Rooms the server holds at once. The default server is public, and every room is memory.
 const MAX_ROOMS: usize = 1000;
 /// Upcoming tracks a room keeps. The client sends at most 50.
@@ -66,6 +69,7 @@ struct Peer {
     connected: bool,
     session_token: String,
     disconnected_at: Option<Instant>,
+    permission: ParticipantPermission,
 }
 
 /// A joiner awaiting host approval (not yet a room member).
@@ -79,13 +83,14 @@ struct Room {
     host_id: String,
     peers: HashMap<String, Peer>,
     pending: HashMap<String, Pending>,
-    suggestions: HashMap<String, Suggestion>,
+    suggestions: Vec<Suggestion>,
     current_track: Option<Track>,
     is_playing: bool,
     position_ms: i64,
     last_update_ms: i64,
     volume: f64,
     queue: Vec<Track>,
+    repeat: Option<String>,
     /// A device link room: keyed by a secret, no approval step, host = the playing device.
     link: bool,
     /// Link rooms: since when no device has been connected (set by the sweep).
@@ -102,13 +107,14 @@ impl Room {
             host_id: String::new(),
             peers: HashMap::new(),
             pending: HashMap::new(),
-            suggestions: HashMap::new(),
+            suggestions: Vec::new(),
             current_track: None,
             is_playing: false,
             position_ms: 0,
             last_update_ms: 0,
             volume: 1.0,
             queue: Vec::new(),
+            repeat: None,
             link,
             idle_since: None,
             pair: None,
@@ -124,6 +130,7 @@ impl Room {
                 username: p.username.clone(),
                 is_host: *id == self.host_id,
                 is_connected: p.connected,
+                permission: p.permission,
             })
             .collect()
     }
@@ -140,6 +147,8 @@ impl Room {
             last_update_ms: self.last_update_ms,
             volume: self.volume,
             queue: self.queue.clone(),
+            suggestions: self.suggestions.clone(),
+            repeat: self.repeat.clone(),
         }
     }
 
@@ -193,7 +202,7 @@ impl Room {
                 ServerMessage::JoinRequest { user_id: id.clone(), username: p.username.clone() },
             );
         }
-        for s in self.suggestions.values() {
+        for s in &self.suggestions {
             self.send_to(
                 &self.host_id,
                 ServerMessage::SuggestionReceived { suggestion: s.clone() },
@@ -331,6 +340,7 @@ impl Server {
                         connected: true,
                         session_token: token.clone(),
                         disconnected_at: None,
+                        permission: ParticipantPermission::Control,
                     },
                 );
                 let room = Room { host_id: user_id.clone(), peers, ..Room::empty(false) };
@@ -397,6 +407,7 @@ impl Server {
                         connected: true,
                         session_token: token.clone(),
                         disconnected_at: None,
+                        permission: ParticipantPermission::RequestSongs,
                     },
                 );
                 // Normalize to the live position so the joiner seeks to where the host *is now*,
@@ -410,6 +421,7 @@ impl Server {
                     username: p.username,
                     is_host: false,
                     is_connected: true,
+                    permission: ParticipantPermission::RequestSongs,
                 };
                 // The joiner gets the full state (their client resolves current_track + seeks to the
                 // live position); everyone else just sees a new participant.
@@ -490,6 +502,9 @@ impl Server {
                     PlaybackKind::SetVolume => {
                         room.volume = p.volume;
                     }
+                    PlaybackKind::SetRepeat => {
+                        room.repeat = p.repeat.clone();
+                    }
                 }
                 // Host already applied it locally; broadcast to guests only (no echo).
                 room.broadcast(&ServerMessage::SyncPlayback(p), Some(&me));
@@ -514,19 +529,28 @@ impl Server {
                 let (Some(me), Some(code)) = (uid.clone(), room_code.clone()) else { return };
                 let mut rooms = self.rooms.lock().await;
                 let Some(room) = rooms.get_mut(&code) else { return };
-                if room.is_host(&me) {
+                if room.link || room.is_host(&me) {
                     return; // host adds tracks directly
                 }
                 let Some(peer) = room.peers.get(&me) else { return };
+                if peer.permission == ParticipantPermission::ListenOnly {
+                    let _ = tx.send(err("permission_denied", "You are in listen-only mode."));
+                    return;
+                }
+                if room.suggestions.len() >= MAX_SUGGESTIONS {
+                    let _ = tx.send(err("too_many_suggestions", "Too many pending requests."));
+                    return;
+                }
                 let suggestion = Suggestion {
                     id: gen_token(),
                     from_user_id: me.clone(),
                     from_username: peer.username.clone(),
                     track,
                 };
-                room.suggestions.insert(suggestion.id.clone(), suggestion.clone());
-                let host_id = room.host_id.clone();
-                room.send_to(&host_id, ServerMessage::SuggestionReceived { suggestion });
+                room.suggestions.push(suggestion.clone());
+                // Broadcast to everyone in the room so requested tracks appear greyed out in
+                // every participant's queue until the host approves or declines them.
+                room.broadcast(&ServerMessage::SuggestionReceived { suggestion }, None);
             }
 
             ClientMessage::ApproveSuggestion { id } => {
@@ -537,10 +561,11 @@ impl Server {
                     return;
                 }
                 // The host client does the actual queueing (it owns the playback queue) and will
-                // broadcast a SyncQueue; here we just drop the pending suggestion and notify the
-                // suggester.
-                if let Some(s) = room.suggestions.remove(&id) {
-                    room.send_to(&s.from_user_id, ServerMessage::SuggestionApproved { id });
+                // broadcast a SyncQueue; here we drop the pending suggestion and tell everyone so
+                // the greyed-out request clears from every participant's queue.
+                if let Some(pos) = room.suggestions.iter().position(|s| s.id == id) {
+                    room.suggestions.remove(pos);
+                    room.broadcast(&ServerMessage::SuggestionApproved { id }, None);
                 }
             }
 
@@ -551,15 +576,58 @@ impl Server {
                 if !room.is_host(&me) {
                     return;
                 }
-                if let Some(s) = room.suggestions.remove(&id) {
-                    room.send_to(
-                        &s.from_user_id,
-                        ServerMessage::SuggestionRejected {
+                if let Some(pos) = room.suggestions.iter().position(|s| s.id == id) {
+                    room.suggestions.remove(pos);
+                    room.broadcast(
+                        &ServerMessage::SuggestionRejected {
                             id,
-                            reason: "The host declined your suggestion.".into(),
+                            reason: "The host declined your request.".into(),
                         },
+                        None,
                     );
                 }
+            }
+
+            ClientMessage::SetPermission { user_id: target, permission } => {
+                let (Some(me), Some(code)) = (uid.clone(), room_code.clone()) else { return };
+                let mut rooms = self.rooms.lock().await;
+                let Some(room) = rooms.get_mut(&code) else { return };
+                if room.link || !room.is_host(&me) || target == me {
+                    return;
+                }
+                if let Some(peer) = room.peers.get_mut(&target) {
+                    peer.permission = permission;
+                    room.broadcast(
+                        &ServerMessage::PermissionChanged { user_id: target, permission },
+                        None,
+                    );
+                }
+            }
+
+            ClientMessage::GuestAction { action } => {
+                let (Some(me), Some(code)) = (uid.clone(), room_code.clone()) else { return };
+                let rooms = self.rooms.lock().await;
+                let Some(room) = rooms.get(&code) else { return };
+                if room.link || room.is_host(&me) {
+                    return;
+                }
+                let Some(peer) = room.peers.get(&me) else { return };
+                if peer.permission != ParticipantPermission::Control {
+                    let _ = tx.send(err(
+                        "permission_denied",
+                        "You don't have permission to control playback.",
+                    ));
+                    return;
+                }
+                let host_id = room.host_id.clone();
+                room.send_to(
+                    &host_id,
+                    ServerMessage::GuestAction {
+                        from_user_id: me,
+                        from_username: peer.username.clone(),
+                        action,
+                    },
+                );
             }
 
             ClientMessage::KickUser { user_id: target } => {
@@ -687,6 +755,7 @@ impl Server {
                             // would let `reconnect{session_token:""}` take this slot.
                             session_token: gen_token(),
                             disconnected_at: None,
+                            permission: ParticipantPermission::default(),
                         },
                     );
                     let user = User {
@@ -694,6 +763,7 @@ impl Server {
                         username: name,
                         is_host: room.is_host(&device_id),
                         is_connected: true,
+                        permission: ParticipantPermission::default(),
                     };
                     room.broadcast(&ServerMessage::UserJoined { user }, Some(&device_id));
                 }
@@ -1857,5 +1927,156 @@ mod tests {
 
         server.cleanup(t0 + LINK_IDLE_TTL + Duration::from_secs(1)).await;
         assert!(!server.rooms.lock().await.contains_key(KEY));
+    }
+
+    #[tokio::test]
+    async fn participant_permissions_and_requests() {
+        use listen_protocol::GuestAction;
+
+        let server = Server::default();
+        let (mut host, mut g1, _) = room_with_guest(&server).await;
+
+        // Default guest permission is RequestSongs.
+        let t = Track {
+            id: "dQw4w9WgXcQ".into(),
+            title: "Song".into(),
+            artist: "Artist".into(),
+            thumbnail: None,
+            duration_ms: 1000,
+            queued_by: None,
+        };
+        // RequestSongs guest cannot run GuestAction directly.
+        g1.send(&server, ClientMessage::GuestAction { action: GuestAction::TogglePlay }).await;
+        assert_eq!(error_code(&g1.drain()), Some("permission_denied"));
+
+        // RequestSongs guest CAN suggest; it is broadcast to the whole room and stays pending.
+        g1.send(&server, ClientMessage::Suggest { track: t.clone() }).await;
+        let h_got = host.drain();
+        let g1_got = g1.drain();
+        let sug_id = h_got
+            .iter()
+            .find_map(|m| match m {
+                ServerMessage::SuggestionReceived { suggestion } => Some(suggestion.id.clone()),
+                _ => None,
+            })
+            .expect("host gets SuggestionReceived");
+        assert!(
+            g1_got.iter().any(|m| matches!(m, ServerMessage::SuggestionReceived { .. })),
+            "guest also gets SuggestionReceived for queue display: {g1_got:?}"
+        );
+
+        // A late joiner sees the pending request in RoomState.suggestions.
+        let mut g2 = Conn::new();
+        g2.send(
+            &server,
+            ClientMessage::JoinRoom {
+                room_code: host.code.clone().unwrap(),
+                username: "g2".into(),
+            },
+        )
+        .await;
+        host.send(&server, ClientMessage::ApproveJoin { user_id: g2.id() }).await;
+        let g2_approved = g2.drain();
+        match g2_approved.iter().find(|m| matches!(m, ServerMessage::JoinApproved { .. })) {
+            Some(ServerMessage::JoinApproved { state, .. }) => {
+                assert_eq!(state.suggestions.len(), 1);
+                assert_eq!(state.suggestions[0].id, sug_id);
+            }
+            other => panic!("expected JoinApproved, got {other:?}"),
+        }
+        host.drain();
+        g1.drain();
+
+        // ListenOnly blocks both Suggest and GuestAction.
+        host.send(
+            &server,
+            ClientMessage::SetPermission {
+                user_id: g1.id(),
+                permission: ParticipantPermission::ListenOnly,
+            },
+        )
+        .await;
+        assert!(matches!(
+            &g1.drain()[..],
+            [ServerMessage::PermissionChanged {
+                permission: ParticipantPermission::ListenOnly,
+                ..
+            }]
+        ));
+        host.drain();
+        g2.drain();
+
+        g1.send(&server, ClientMessage::Suggest { track: t.clone() }).await;
+        assert_eq!(error_code(&g1.drain()), Some("permission_denied"));
+        g1.send(&server, ClientMessage::GuestAction { action: GuestAction::Next }).await;
+        assert_eq!(error_code(&g1.drain()), Some("permission_denied"));
+
+        // Control allows GuestAction, forwarded to the host.
+        host.send(
+            &server,
+            ClientMessage::SetPermission {
+                user_id: g1.id(),
+                permission: ParticipantPermission::Control,
+            },
+        )
+        .await;
+        host.drain();
+        g1.drain();
+        g2.drain();
+        g1.send(&server, ClientMessage::GuestAction { action: GuestAction::Next }).await;
+        let host_got = host.drain();
+        assert!(
+            matches!(
+                &host_got[..],
+                [ServerMessage::GuestAction { from_user_id, action: GuestAction::Next, .. }] if *from_user_id == g1.id()
+            ),
+            "{host_got:?}"
+        );
+
+        // Ignored suggestions stay pending; ApproveSuggestion clears and broadcasts to all.
+        assert_eq!(server.rooms.lock().await[&host.code.clone().unwrap()].suggestions.len(), 1);
+        host.send(&server, ClientMessage::ApproveSuggestion { id: sug_id.clone() }).await;
+        assert!(
+            matches!(&g1.drain()[..], [ServerMessage::SuggestionApproved { id }] if *id == sug_id)
+        );
+        assert!(
+            matches!(&g2.drain()[..], [ServerMessage::SuggestionApproved { id }] if *id == sug_id)
+        );
+        assert!(server.rooms.lock().await[&host.code.clone().unwrap()].suggestions.is_empty());
+
+        // RejectSuggestion also broadcasts to all and removes the pending request.
+        g2.send(&server, ClientMessage::Suggest { track: t }).await;
+        let rej_id = host
+            .drain()
+            .into_iter()
+            .find_map(|m| match m {
+                ServerMessage::SuggestionReceived { suggestion } => Some(suggestion.id),
+                _ => None,
+            })
+            .unwrap();
+        g1.drain();
+        g2.drain();
+        host.send(&server, ClientMessage::RejectSuggestion { id: rej_id.clone() }).await;
+        assert!(
+            matches!(&g1.drain()[..], [ServerMessage::SuggestionRejected { id, .. }] if *id == rej_id)
+        );
+        assert!(
+            matches!(&g2.drain()[..], [ServerMessage::SuggestionRejected { id, .. }] if *id == rej_id)
+        );
+        assert!(server.rooms.lock().await[&host.code.clone().unwrap()].suggestions.is_empty());
+
+        // Host SetRepeat persists in room state and broadcasts to guests.
+        let mut rep = Playback::new(PlaybackKind::SetRepeat);
+        rep.repeat = Some("one".into());
+        host.send(&server, ClientMessage::Playback(rep)).await;
+        assert!(matches!(
+            &g1.drain()[..],
+            [ServerMessage::SyncPlayback(p)]
+                if p.kind == PlaybackKind::SetRepeat && p.repeat.as_deref() == Some("one")
+        ));
+        assert_eq!(
+            server.rooms.lock().await[&host.code.clone().unwrap()].repeat.as_deref(),
+            Some("one")
+        );
     }
 }
